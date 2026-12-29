@@ -1,0 +1,22 @@
+{
+  "forward": {
+    "calls": 160,
+    "first_seconds": 0.14528033300302923,
+    "median_seconds_after_three": 0.01902649994008243
+  },
+  "A": {
+    "calls": 120,
+    "first_seconds": 3.007680291077122,
+    "median_seconds_after_three": 0.0016067500691860914
+  },
+  "B": {
+    "calls": 80,
+    "first_seconds": 0.051973790978081524,
+    "median_seconds_after_three": 0.0015794580103829503
+  },
+  "read": {
+    "calls": 160,
+    "first_seconds": 0.11884170898701996,
+    "median_seconds_after_three": 0.0025713329669088125
+  }
+}

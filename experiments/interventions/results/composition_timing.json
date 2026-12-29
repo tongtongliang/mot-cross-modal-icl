@@ -1,0 +1,17 @@
+{
+  "inspect": {
+    "first": 2.734488250047434,
+    "median_after_three": 0.004893167002592236,
+    "calls": 340
+  },
+  "pre": {
+    "first": 2.0319615000043996,
+    "median_after_three": 0.0002139579737558961,
+    "calls": 160
+  },
+  "post": {
+    "first": 0.07463620899943635,
+    "median_after_three": 4.924996756017208e-05,
+    "calls": 160
+  }
+}

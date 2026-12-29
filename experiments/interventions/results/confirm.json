@@ -1,0 +1,42 @@
+{
+  "trials": 4096,
+  "seed": 4923171,
+  "selection_seed": 912940,
+  "error_order": [
+    "direct",
+    "mix",
+    "reverse",
+    "additive",
+    "base",
+    "A_map_average",
+    "A_turn_average",
+    "B_direction_average"
+  ],
+  "seconds": {
+    "inspect": {
+      "first": 2.866042291978374,
+      "median_after_three": 0.004845667048357427,
+      "calls": 660
+    },
+    "finish": {
+      "first": 0.04294133302755654,
+      "median_after_three": 0.00022504199296236038,
+      "calls": 240
+    },
+    "A_entry": {
+      "first": 1.7744871660252102,
+      "median_after_three": 0.0014957920066080987,
+      "calls": 2720
+    },
+    "B_entry": {
+      "first": 0.07524529204238206,
+      "median_after_three": 0.0012449169880710542,
+      "calls": 160
+    },
+    "predict": {
+      "first": 2.382790917006787,
+      "median_after_three": 0.002573082980234176,
+      "calls": 480
+    }
+  }
+}

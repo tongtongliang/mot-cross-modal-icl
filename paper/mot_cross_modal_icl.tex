@@ -1,0 +1,1001 @@
+\documentclass[10pt]{article}
+\usepackage[top=0.68in,bottom=0.68in,left=0.82in,right=0.82in]{geometry}
+\linespread{1.04}
+\usepackage{amsmath,amssymb,amsthm,mathtools,bm}
+\usepackage[numbers,sort&compress]{natbib}
+\setlength{\bibsep}{1.5pt}
+\usepackage[colorlinks=true,citecolor=blue,linkcolor=blue,urlcolor=blue]{hyperref}
+\usepackage{enumitem}
+\usepackage{booktabs,array,tabularx}
+\usepackage{microtype}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,decorations.pathreplacing,plotmarks,positioning}
+
+\definecolor{sea}{HTML}{126578}
+\definecolor{rust}{HTML}{AD4D22}
+\definecolor{ink}{HTML}{26394B}
+\definecolor{gold}{HTML}{B07C12}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\renewcommand{\P}{\mathbb P}
+\newcommand{\cM}{\mathcal M}
+\newcommand{\cF}{\mathcal F}
+\newcommand{\cS}{\mathcal S}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\ip}[2]{\langle #1,#2\rangle}
+\DeclareMathOperator{\reach}{reach}
+\DeclareMathOperator{\softmax}{softmax}
+
+\hypersetup{
+  pdftitle={Cross-Modal In-Context Learning in Mixture-of-Transformers},
+  pdfauthor={Tongtong Liang}
+}
+
+\title{Cross-Modal In-Context Learning in Mixture-of-Transformers}
+\author{Tongtong Liang}
+\date{December 24, 2026}
+
+
+\begin{document}
+\maketitle
+\begin{abstract}
+Two sensors observe the same dynamics through different observation maps.
+When sensor B joins late, it can use sensor A's earlier observations to predict
+its own next reading. Projecting both endpoints of a transition onto a common
+manifold gives the same example of the dynamics in either sensor. B's short
+history tells the model how to express the next state in B's coordinates.
+On a circle with variable angular speed, we hold B's two frames fixed and
+give a pretrained Mixture-of-Transformers (MoT) one earlier frame from A.
+That frame completes a previously observed turn and reduces B's mean squared
+forecast error by $96\%$.
+Interventions on the key--value cache show that B's forecast follows changes in
+the motion recorded by A and is largely insensitive to A's observation map.
+For a general family of dynamics on a manifold, we construct a fixed-weight MoT
+whose in-context prediction bound separates the two sample requirements.
+The complexity of the dynamics is divided by the number of transitions seen by A,
+and the complexity of B's observation map by the number seen by B.
+\end{abstract}
+
+\section{Cross-Modal In-Context Learning Setup}
+\label{sec:setup}
+
+In the in-context learning (ICL) problem studied by \citet{shi}, a fixed-weight
+Transformer receives examples of an unknown function $\phi$ on a manifold $\cM$
+and predicts its value at a new point,
+\begin{equation}
+\underbrace{\bigl(z_i, \phi(z_i)\bigr)_{i=1}^n}_{\text{context}},
+\qquad
+\underbrace{z_*}_{\text{query}}
+\quad\longmapsto\quad
+\phi(z_*).
+\label{eq:unimodal-icl}
+\end{equation}
+The model stores candidate functions in its weights. The examples in the prompt
+tell the model which candidates fit the current task.
+
+We consider two sensors, A and B, that observe the same system. In each episode,
+draw a transition law $f\colon\cM\to\cM$ and two observation maps
+$\bm{\tau}_m\colon\cM\to\R^{d_m}$, $m\in\{A,B\}$. All three functions stay fixed
+within the episode. A known time index may also enter the law, as in
+Section~\ref{sec:experiment}. A sensor that sees a transition from $z$ to $f(z)$ records
+\begin{equation}
+\bm{x}^{(m)} = \bm{\tau}_m(z) \in \R^{d_m},
+\qquad
+\bm{y}^{(m)} = \bm{\tau}_m\bigl(f(z)\bigr) \in \R^{d_m}.
+\label{eq:demo}
+\end{equation}
+A has been recording the system for some time. B joins later and must predict
+its next reading. With $n_A\ge n_B\ge1$ observed transitions, the prompt and
+prediction task are
+\begin{equation}
+P := \Bigl(\bigl(\bm{x}_i^{(A)}, \bm{y}_i^{(A)}\bigr)_{i=1}^{n_A},\;
+\bigl(\bm{x}_i^{(B)}, \bm{y}_i^{(B)}\bigr)_{i=1}^{n_B}\Bigr),
+\qquad
+\bigl(P,\, \bm{x}_*^{(B)}\bigr)
+\;\longmapsto\;
+\bm{y}_*^{(B)} = \bm{\tau}_B\bigl(f(z_*)\bigr).
+\label{eq:prompt}
+\end{equation}
+
+The difficulty is that even when A and B observe the same transition, their
+\emph{labels} generally differ. B needs the motion that A observed, expressed
+through B's own map. In a Mixture-of-Transformers (MoT) \citep{mot}, each sensor
+has its own projections and feed-forward network (FFN). Shared attention allows
+B to read A's key--value (KV) cache. We study what information B can use from
+that cache and how much of its own history it still needs.
+
+The distinction between \emph{frames} and \emph{transitions} will be useful.
+On a trajectory, two consecutive readings give one transition example, and
+the last reading also serves as the query. In the circle experiment, B has
+two frames and hence just one transition. The theory allows more general
+collections of transition examples.
+\clearpage
+
+\subsection{Shared dynamics and sensor-specific observations}
+
+Let $\cM$ be a compact, connected, smooth $d$-dimensional Riemannian manifold
+without boundary. Each sensor has a fixed smooth embedding $\bm{\iota}_m$
+with image $\cM_m\subset\R^{d_m}$. The observation map varies across episodes
+by a displacement $\bm s_m(z)$ normal to the embedded manifold at $\bm\iota_m(z)$,
+\begin{equation}
+ \bm{\tau}_m(z)=\bm{\iota}_m(z)+\bm{s}_m(z),\qquad
+ \bm{s}_m(z)\perp T_{\bm{\iota}_m(z)}\cM_m,\qquad
+ \norm{\bm{s}_m(z)}\le \sigma_m < \rho_m:=\reach(\cM_m).
+ \label{eq:obs}
+\end{equation}
+The reach is the radius within which nearest-point projection is unique
+\citep{federer}. Projecting a reading onto $\cM_m$ therefore recovers
+$\bm\iota_m(z)$. Write $\pi_m$ for this projection followed by
+$\bm\iota_m^{-1}$, so $\pi_m(\bm\tau_m(z))=z$.
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth,font=\footnotesize]
+  % ==================== Panel (a): Commutative transition diagram ====================
+  \begin{scope}[xshift=0cm, yshift=0cm]
+    \node[font=\small\bfseries, text=ink] at (2.90, 2.10) {(a) Two views of a shared latent transition};
+
+    \node[text=sea, font=\small] (xa) at (0.85, 0.72) {$\bm{x}^{(A)}$};
+    \node[text=ink, font=\small] (z)  at (2.90, 0.72) {$z \in \cM$};
+    \node[text=rust, font=\small] (xb) at (4.95, 0.72) {$\bm{x}^{(B)}$};
+
+    \node[text=sea, font=\small] (ya) at (0.85, -0.78) {$\bm{y}^{(A)}$};
+    \node[text=ink, font=\small] (fz) at (2.90, -0.78) {$f(z) \in \cM$};
+    \node[text=rust, font=\small] (yb) at (4.95, -0.78) {$\bm{y}^{(B)}$};
+
+    \draw[->, thick, sea]  (z)  -- node[above, text=sea] {$\bm{\tau}_A$} (xa);
+    \draw[->, thick, sea]  (fz) -- node[below, text=sea] {$\bm{\tau}_A$} (ya);
+    \draw[->, thick, rust] (z)  -- node[above, text=rust] {$\bm{\tau}_B$} (xb);
+    \draw[->, thick, rust] (fz) -- node[below, text=rust] {$\bm{\tau}_B$} (yb);
+
+    \draw[->, line width=1.1pt, ink] (z) -- node[right, text=ink] {\textbf{shared} $f$} (fz);
+    \draw[->, semithick, sea, dashed]  (xa) -- node[left, align=right, text=sea] {A's observed\\step} (ya);
+    \draw[->, semithick, rust, dashed] (xb) -- node[right, align=left, text=rust] {B's observed\\step} (yb);
+
+    \node[text=ink!80, font=\scriptsize] at (2.90, -1.68) {$\bm{\tau}_m(z) = \bm{\iota}_m(z) + \bm{s}_m(z)$ fixed within each prompt};
+  \end{scope}
+
+  % ==================== Panel (b): Normal-bundle geometry in R^{d_m} ====================
+  \begin{scope}[xshift=6.95cm, yshift=0cm]
+    \node[font=\small\bfseries, text=ink] at (3.65, 2.10) {(b) Normal displacement at each endpoint};
+
+    \fill[sea!8]
+      plot[domain=0.20:6.80, samples=60]
+        ({\x - 0.84*0.187*cos(deg(0.55*(\x-0.45)))/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))},
+         {0.34*sin(deg(0.55*(\x-0.45))) - 0.06 + 0.84/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))})
+      --
+      plot[domain=6.80:0.20, samples=60]
+        ({\x + 0.84*0.187*cos(deg(0.55*(\x-0.45)))/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))},
+         {0.34*sin(deg(0.55*(\x-0.45))) - 0.06 - 0.84/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))})
+      -- cycle;
+
+    \draw[ink!35, dashed, line width=0.55pt]
+      plot[domain=0.20:6.80, samples=60]
+        ({\x - 0.84*0.187*cos(deg(0.55*(\x-0.45)))/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))},
+         {0.34*sin(deg(0.55*(\x-0.45))) - 0.06 + 0.84/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))});
+    \draw[ink!35, dashed, line width=0.55pt]
+      plot[domain=0.20:6.80, samples=60]
+        ({\x + 0.84*0.187*cos(deg(0.55*(\x-0.45)))/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))},
+         {0.34*sin(deg(0.55*(\x-0.45))) - 0.06 - 0.84/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))});
+
+    \draw[ink, line width=1.15pt]
+      plot[domain=0.20:6.80, samples=60] (\x, {0.34*sin(deg(0.55*(\x-0.45))) - 0.06});
+    \node[anchor=west, text=ink, font=\scriptsize] at (6.84, -0.18) {clean $\cM_m$};
+    \node[above, text=ink!75, font=\scriptsize] at (5.45, 1.14) {offset bound $\sigma_m$};
+
+    \draw[rust!85, densely dashed, line width=0.9pt]
+      plot[domain=0.35:5.20, samples=55]
+        ({\x - 0.48*cos(deg(0.66*(\x-1.35)))*0.187*cos(deg(0.55*(\x-0.45)))/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))},
+         {0.34*sin(deg(0.55*(\x-0.45))) - 0.06 + 0.48*cos(deg(0.66*(\x-1.35)))/sqrt(1 + 0.035*pow(cos(deg(0.55*(\x-0.45))),2))});
+    \node[above, text=rust, font=\scriptsize] at (1.85, 1.14) {observed curve $\bm{\tau}_m(\cM)$};
+
+    \coordinate (c1) at (1.40, 0.110);
+    \coordinate (n1top) at ({1.40 - 0.84*0.159}, {0.110 + 0.84*0.987});
+    \coordinate (n1bot) at ({1.40 + 0.84*0.159}, {0.110 - 0.84*0.987});
+    \coordinate (x1) at ({1.40 - 0.480*0.159}, {0.110 + 0.480*0.987});
+
+    \coordinate (c2) at (5.20, 0.113);
+    \coordinate (n2top) at ({5.20 + 0.84*0.159}, {0.113 + 0.84*0.987});
+    \coordinate (n2bot) at ({5.20 - 0.84*0.159}, {0.113 - 0.84*0.987});
+    \coordinate (y2) at ({5.20 - 0.396*0.159}, {0.113 - 0.396*0.987});
+
+    \draw[ink!40, line width=0.65pt] (n1bot) -- (n1top);
+    \draw[ink!40, line width=0.65pt] (n2bot) -- (n2top);
+    \node[below, text=ink!70, font=\scriptsize] at (n1bot) {normal fiber};
+
+    \draw[->, sea, line width=1.45pt]
+      plot[domain=1.49:5.08, samples=30] (\x, {0.34*sin(deg(0.55*(\x-0.45))) - 0.06});
+    \node[below, text=sea, font=\scriptsize\bfseries] at (2.72, 0.13) {shared step};
+
+    \draw[->, rust, line width=1.1pt] (c1) -- (x1);
+    \draw[->, rust, line width=1.1pt] (c2) -- (y2);
+
+    \fill[ink] (c1) circle (1.9pt);
+    \fill[ink] (c2) circle (1.9pt);
+    \fill[rust] (x1) circle (2.1pt);
+    \fill[rust] (y2) circle (2.1pt);
+
+    \node[below left, xshift=-1pt, yshift=-3.5pt, text=ink, font=\scriptsize] at (c1) {$\bm{\iota}_m(z)$};
+    \node[above right, xshift=1.5pt, yshift=1.5pt, text=ink, font=\scriptsize] at (c2) {$\bm{\iota}_m(f(z))$};
+    \node[above left, inner sep=1.5pt, text=rust, font=\scriptsize\bfseries] at (x1) {$\bm{x}^{(m)}$};
+    \node[below, yshift=-1pt, text=rust, font=\scriptsize\bfseries] at (y2) {$\bm{y}^{(m)}$};
+
+    \node[text=ink!80, font=\scriptsize] at (3.65, -1.68) {projection recovers $\bm{\iota}_m(z)$};
+  \end{scope}
+\end{tikzpicture}
+\makeatletter\def\@captype{figure}\makeatother
+\caption{\textbf{One latent transition, two observed transitions.} The displacements at the two endpoints
+are values of the same sensor-specific function. The embeddings may differ across sensors.}
+\label{fig:setup-geom}
+\end{minipage}
+\end{center}
+
+The shared dynamics determine \emph{where the system goes}. B's map determines
+\emph{what B will record there}. In particular, the target is
+\begin{equation}
+ \bm{y}_*^{(B)}
+ =
+ \underbrace{\bm{\iota}_B(f(z_*))}_{\text{next state in B's embedding}}
+ +\underbrace{\bm{s}_B(f(z_*))}_{\text{B's displacement at that state}} .
+ \label{eq:target-split}
+\end{equation}
+We call $f$ \emph{shared} because both sensors observe its transitions.
+The displacement $\bm s_B$ is \emph{private} to B. It appears in every B
+reading, including the target, so B's history carries information needed
+to predict the full label.
+
+\subsection{Cross-view averaging and shared geometry}
+
+Paired observations across pretraining episodes give a way to calibrate the two
+embeddings. Suppose that, conditional on the state $Z$, the two displacements
+are independent and centered across episodes. Conditioning on A fixes $Z$
+and leaves B's displacement centered. Exchanging A and B gives
+\begin{equation}
+ \E[\bm X^{(B)}\mid\bm X^{(A)}]=\bm\iota_B(Z), \qquad
+ \E[\bm X^{(A)}\mid\bm X^{(B)}]=\bm\iota_A(Z).
+ \label{eq:cv}
+\end{equation}
+For example, an attention read can select neighbors of $\bm x$ in A and
+average their paired B readings,
+\[
+ \sum_i \softmax_i\!\left(-\gamma\norm{\bm x-\bm x_i^{(A)}}^2\right)\bm x_i^{(B)}
+ \qquad(\gamma>0).
+\]
+This uses the cross-view averaging idea behind alternating diffusion
+\citep{lederman,talmon}. For a paired observation, the two conditional means in
+\eqref{eq:cv} give a pair of clean landmarks for the same latent state.
+
+\textbf{The averaging is across episodes.} Within one episode, repeated visits to
+a state reproduce the same displacement. Once calibrated, the landmarks can be
+stored in the model weights. At inference A alone can locate an earlier
+observation relative to those landmarks. Subtracting the clean component
+of a B reading, in turn, gives an example of B's displacement function.
+Section~\ref{sec:approx} uses these two operations to score candidate functions.
+\clearpage
+
+\section{Motivating Study on the Circle}
+\label{sec:experiment}
+
+Take $\cM=S^1$ with $\bm\iota_A(\theta)=\bm\iota_B(\theta)=(\cos\theta,\sin\theta,0)^\top$.
+At the start of each episode, draw $\theta_0$ uniformly on the circle and six
+independent angular increments $\omega_0,\ldots,\omega_5\sim\mathrm{Unif}[0.3,1.5]$.
+The system cycles through these increments every six steps,
+\begin{equation}
+\theta_{t+1} = \theta_t + \omega_{t \bmod 6} \pmod{2\pi}.
+\label{eq:circle}
+\end{equation}
+The step index $q_t=t\bmod 6$ selects the turn in $f(q_t,\theta_t)$. The sequence
+of increments repeats even though the positions generally do not.
+Each sensor independently draws a phase $\phi_m$ uniformly on $[0,2\pi)$ and
+a sign $\chi_m$ uniformly from $\{-1,+1\}$. With $\Delta\theta_t=\theta_t-\theta_{15}$,
+its reading is
+\begin{equation}
+\bm{x}_t^{(m)}
+=
+\begin{pmatrix}\cos\theta_t\\ \sin\theta_t\\0\end{pmatrix}
++\;
+0.3\begin{pmatrix}
+\cos(\phi_m + \chi_m\Delta\theta_t)\cos\theta_t\\
+\cos(\phi_m + \chi_m\Delta\theta_t)\sin\theta_t\\
+\sin(\phi_m + \chi_m\Delta\theta_t)
+\end{pmatrix}.
+\label{eq:circleobs}
+\end{equation}
+The displacement has length $0.3$. The phase fixes its direction at frame 15,
+and the sign determines how that direction changes as the system moves.
+Across episodes the independent uniform phases center both displacements
+at any given angle, as in \eqref{eq:cv}. Within an episode each sensor follows
+one fixed observation map.
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth, font=\footnotesize]
+  % ==================== Panel (a): 3D trajectories around shared S^1 ====================
+  \begin{scope}[xshift=0cm, yshift=0cm]
+    \node[font=\small\bfseries, text=ink] at (0.20, 2.28) {(a) Trajectories around shared $S^1 \subset \R^3$};
+
+    \begin{scope}[x={(2.22cm,0cm)}, y={(0cm,0.88cm)}, z={(0cm,1.05cm)}]
+      \draw[ink!30, dashed, line width=0.7pt]
+        plot[domain=0:360, samples=90] ({cos(\x)}, {sin(\x)}, 0);
+
+      \draw[->, gold!90!black, line width=1.8pt]
+        plot[domain=148:192, samples=24] ({cos(\x)}, {sin(\x)}, 0);
+      \draw[->, gold!90!black, line width=1.8pt]
+        plot[domain=16:58, samples=24] ({cos(\x)}, {sin(\x)}, 0);
+
+      \draw[ink!70, line width=0.95pt]
+        plot[domain=192:376, samples=55] ({cos(\x)}, {sin(\x)}, 0);
+
+      \draw[sea, line width=1.2pt]
+        plot[domain=148:376, samples=75]
+          ({(1 + 0.30*cos(525 - \x))*cos(\x)},
+           {(1 + 0.30*cos(525 - \x))*sin(\x)},
+           {0.30*sin(525 - \x)});
+
+      \draw[rust, line width=1.35pt]
+        plot[domain=336:376, samples=22]
+          ({(1 + 0.30*cos(\x - 365))*cos(\x)},
+           {(1 + 0.30*cos(\x - 365))*sin(\x)},
+           {0.30*sin(\x - 365)});
+      \draw[->, rust, densely dashed, line width=1.25pt]
+        plot[domain=376:420, samples=24]
+          ({(1 + 0.30*cos(\x - 365))*cos(\x)},
+           {(1 + 0.30*cos(\x - 365))*sin(\x)},
+           {0.30*sin(\x - 365)});
+
+      \foreach \ang/\lbl in {148/9, 192/10, 228/11, 264/12, 300/13, 336/14, 376/15} {
+        \coordinate (C\lbl) at ({cos(\ang)}, {sin(\ang)}, 0);
+        \coordinate (A\lbl) at ({(1 + 0.30*cos(525 - \ang))*cos(\ang)},
+                                {(1 + 0.30*cos(525 - \ang))*sin(\ang)},
+                                {0.30*sin(525 - \ang)});
+        \draw[sea!55, line width=0.55pt] (C\lbl) -- (A\lbl);
+        \fill[ink!80] (C\lbl) circle (1.3pt);
+        \fill[sea] (A\lbl) circle (2.0pt);
+      }
+
+      \foreach \ang/\lbl in {336/14, 376/15, 420/16} {
+        \coordinate (CB\lbl) at ({cos(\ang)}, {sin(\ang)}, 0);
+        \coordinate (B\lbl) at ({(1 + 0.30*cos(\ang - 365))*cos(\ang)},
+                                {(1 + 0.30*cos(\ang - 365))*sin(\ang)},
+                                {0.30*sin(\ang - 365)});
+        \draw[rust!65, line width=0.6pt] (CB\lbl) -- (B\lbl);
+      }
+      \coordinate (Gmid) at ({cos(38)}, {sin(38)}, 0);
+      \fill[ink!80] (CB16) circle (1.3pt);
+      \fill[rust] (B14) circle (2.2pt);
+      \fill[rust] (B15) circle (2.2pt);
+      \draw[rust, fill=white, line width=1.1pt] (B16) circle (2.5pt);
+    \end{scope}
+
+    \node[above left, inner sep=1.5pt, text=sea, font=\scriptsize] at (A9) {$\bm{x}_9^{(A)}$};
+    \node[left, text=gold!80!black, font=\scriptsize\bfseries] at (-2.85, 0.18) {turn $\omega_3$};
+    \node[below left, inner sep=1.5pt, text=sea, font=\scriptsize] at (A10) {$\bm{x}_{10}^{(A)}$};
+    \node[below, text=sea, font=\scriptsize] at (-0.20, -1.32) {A's earlier readings};
+
+    \node[left, inner sep=2pt, text=sea, font=\scriptsize] at (A15) {$\bm{x}_{15}^{(A)}$};
+
+    \node[below right, inner sep=1.5pt, text=rust, font=\scriptsize\bfseries] at (B14) {$\bm{x}_{14}^{(B)}$ (B joins)};
+    \node[right, xshift=2pt, text=rust, font=\scriptsize\bfseries] at (B15) {$\bm{x}_{15}^{(B)}$ (query)};
+    \node[above right, inner sep=1.5pt, text=rust, font=\scriptsize\bfseries] at (B16) {target $\bm{x}_{16}^{(B)}$};
+
+    \draw[gold!80!black, thin] (Gmid) -- ++(-0.62, 0.18) node[left, inner sep=1.5pt, text=gold!80!black, font=\scriptsize\bfseries] {same $\omega_3$};
+    \node[text=ink!75, font=\scriptsize] at (-0.42, 1.12) {shared $\cM = S^1$};
+  \end{scope}
+
+  % ==================== Panel (b): Normal-plane cross-section at theta_t ====================
+  \begin{scope}[xshift=7.85cm, yshift=0.05cm]
+    \node[font=\small\bfseries, text=ink] at (0.30, 2.23) {(b) Displacements in the normal plane};
+
+    \draw[->, ink!45, line width=0.6pt] (-1.75, 0) -- (1.85, 0) node[right, text=ink!80, font=\scriptsize] {radial};
+    \draw[->, ink!45, line width=0.6pt] (0, -1.58) -- (0, 1.68) node[above, text=ink!80, font=\scriptsize] {vertical};
+
+    \fill[ink!4] (0,0) circle (1.34cm);
+    \draw[ink!45, dashed, line width=0.7pt] (0,0) circle (1.34cm);
+
+    \fill[ink] (0,0) circle (2.2pt);
+    \node[below left, text=ink, font=\scriptsize] at (-0.03, -0.04) {$\bm{\iota}_m(\theta_t)$};
+
+    \coordinate (SA) at (58:1.34);
+    \draw[->, sea, line width=1.15pt] (0,0) -- (SA);
+    \fill[sea] (SA) circle (2.2pt);
+    \draw[->, sea!80, line width=0.7pt] (78:1.52) arc (78:38:1.52);
+    \node[above right, text=sea, font=\scriptsize, align=left] at (52:1.40) {$\bm{s}_A(\theta_t)$\\($\phi_A,\, \chi_A=-1$)};
+
+    \coordinate (SB) at (-54:1.34);
+    \draw[->, rust, line width=1.15pt] (0,0) -- (SB);
+    \fill[rust] (SB) circle (2.2pt);
+    \draw[->, rust!80, line width=0.7pt] (-74:1.52) arc (-74:-34:1.52);
+    \node[below right, text=rust, font=\scriptsize, align=left] at (-50:1.40) {$\bm{s}_B(\theta_t)$\\($\phi_B,\, \chi_B=+1$)};
+
+    \draw[<->, ink!60, line width=0.55pt] (180:0.08) -- node[above, font=\scriptsize, text=ink!75] {$\sigma_m\!=\!0.3$} (180:1.30);
+  \end{scope}
+\end{tikzpicture}
+\makeatletter\def\@captype{figure}\makeatother
+\caption{\textbf{Predicting B's next reading.} A observes frames 9--15 and B observes frames 14--15.
+The two gold arcs use the same increment $\omega_3$. A records the earlier arc.
+B must predict the endpoint of the later arc through its own observation map.}
+\label{fig:circle-3d}
+\end{minipage}
+\end{center}
+
+\subsection{Pretraining and evaluation}
+
+We pretrain a one-layer, four-head MoT to predict the next 3D reading of each
+sensor. Each batch contains fresh trajectories. Causal attention lets a sensor
+use both streams up to the current time. We vary the visible history lengths,
+sometimes starting both sensors together and sometimes letting B join late.
+The model sees the readings and time indices, with no labels for the speeds
+or observation maps.
+
+We freeze the weights and predict B's reading at frame 16. A pair $(a,b)$ denotes
+the numbers of frames visible to A and B, both ending at frame 15.
+The error is mean squared error (MSE) per coordinate, averaged over
+$2{,}048$ test episodes and five training seeds. Appendix~\ref{app:exp}
+gives the training schedules and controls.
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering
+\begin{tikzpicture}[x=.98cm,y=.90cm,font=\small]
+\node[anchor=west,font=\small\bfseries] at (3.68,3.74) {Observed frames};
+\node[anchor=west,font=\small\bfseries] at (8.05,3.74) {MSE for B's frame 16};
+\fill[sea!9] (1.04,.04) rectangle (2.73,3.22);
+\foreach \t in {9,...,15} {
+ \pgfmathsetmacro{\place}{1.40+(\t-9)*.95}
+ \node[font=\footnotesize] at (\place,3.16) {\t};
+ \draw[ink!12] (\place,.10)--(\place,2.93);}
+\draw[->,>=Stealth,sea,semithick] (1.40,3.49)--(2.35,3.49) node[midway,above=-1pt] {$\omega_3$};
+\foreach \ypos/\a/\b/\mseval/\tone in {2.54/14/14/0.04340/ink!53,1.86/10/14/0.04560/ink!53,1.18/9/14/0.00174/sea,.50/9/9/0.00130/sea} {
+ \foreach \from/\offset/\col/\sensor in {\a/.134/sea/A,\b/-.134/rust/B} {
+  \node[text=\col,font=\footnotesize] at (.44,\ypos+\offset) {\sensor};
+  \draw[\col,thick] ({1.40+(\from-9)*.95},\ypos+\offset)--(7.10,\ypos+\offset);
+  \foreach \t in {\from,...,15}{
+   \fill[\col] ({1.40+(\t-9)*.95},\ypos+\offset)circle(2.1pt);}}
+ \fill[\tone] (8.15,\ypos-.080)rectangle({8.15+114*\mseval},\ypos+.080);
+ \node[anchor=east,font=\small\bfseries] at (15.26,\ypos){\mseval};}
+\foreach \v in {0,.01,.02,.03,.04,.05} {
+ \draw[ink!13] ({8.15+114*\v},.10)--({8.15+114*\v},2.93);
+ \node[font=\footnotesize] at ({8.15+114*\v},3.16){\pgfmathprintnumber[fixed,precision=2,fixed zerofill]{\v}};}
+\draw[ink!24] (.1,1.52)--(15.18,1.52);
+\end{tikzpicture}
+\makeatletter\def\@captype{figure}\makeatother
+\caption{\textbf{One more frame from A reduces B's MSE by $96\%$.} In the first three rows B sees
+the same two frames. The third row adds A's frame 9, completing the transition $9\to10$.
+In the last row both sensors see it.}
+\label{fig:history}
+\end{minipage}
+\end{center}
+\clearpage
+
+\subsection{What B learns from A's earlier observations}
+
+With B fixed at frames 14--15, extending A's history from two to six frames
+barely changes the error (Figure~\ref{fig:history}). None of those frames reveal
+$\omega_3$, the increment needed for $15\to16$. Adding A's frame 9 provides
+the earlier transition $9\to10$, which uses exactly this increment.
+\textbf{B's mean MSE falls from $0.04560$ to $0.00174$.} All five seeds improve.
+Neither $(6,2)$ nor $(7,2)$ occurred in the training schedule.
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering
+\begin{tikzpicture}[x=.82cm,y=58cm,font=\small]
+\foreach \yval in {0,.01,.02,.03,.04}{
+ \draw[ink!14] (0,\yval)--(14,\yval);
+ \node[anchor=east,font=\footnotesize] at (0,\yval) {\pgfmathprintnumber[fixed,precision=2,fixed zerofill]{\yval}};}
+\draw[ink!65] (0,.049)--(0,0)--(14,0);
+\node[rotate=90,font=\small] at (-1.55,.024) {B's MSE};
+\foreach \t in {2,3,4,5,6,7,8,10,12,14,16}{
+ \draw[ink!65] (\t-2,0)--(\t-2,-.001);
+ \node[below,font=\footnotesize] at (\t-2,-.0006) {\t};}
+\node at (7,-.0105){Frames observed by B};
+\draw[ink!78,line width=.85pt] plot[mark=square*,mark size=1.6pt] coordinates {
+ (0,0.04340206)(1,0.04321596)(2,0.04322104)(3,0.04334736)(4,0.04451923)(5,0.00130385)
+ (6,0.00114739)(8,0.00110597)(10,0.00111205)(11,0.00110850)(12,0.00112401)(14,0.00118494)};
+\draw[sea,line width=1.2pt] plot[mark=*,mark size=1.65pt] coordinates {
+ (0,0.00153459)(1,0.00113726)(2,0.00114141)(3,0.00114270)(4,0.00114480)(5,0.00114386)
+ (6,0.00114761)(8,0.00110711)(10,0.00110425)(11,0.00110689)(12,0.00112384)(14,0.00118494)};
+\draw[ink!80,thin] (5.45,.039)--(4.15,.039);
+\node[anchor=west,text=ink] at (5.42,.039) {A and B start together};
+\draw[sea,thin] (1.3,.003)--(1.3,.0105);
+\node[anchor=west,sea,font=\footnotesize] at (1.30,.0105) {A has all 16 frames};
+\draw[ink!70,thin] (9,.003)--(9,.013)--(9.55,.013);
+\node[anchor=west,font=\footnotesize] at (9.55,.013) {Both streams cover $9\to 10$};
+\end{tikzpicture}
+\makeatletter\def\@captype{figure}\makeatother
+\caption{\textbf{The amount of history B needs depends on what A has observed.}
+With a common start, the error drops at seven frames. With 16 frames from A,
+two B frames already give low error. Both curves use the same frozen MoT.}
+\label{fig:joint}
+\end{minipage}
+\end{center}
+
+With a single constant speed, B's own two frames already exhibit the required
+motion. Extending A from two to sixteen frames then changes MSE only from
+$0.00112$ to $0.00111$.
+
+Training histories matter as well. On the six-speed
+task at $(16,2)$, training only on complete histories gives MSE $0.06991$,
+compared with $0.00153$ under mixed lengths. Both models optimize the same
+next-frame loss. In the mixed schedule B often has to predict a step that
+only A has observed. When both sensors see 16 frames at test time, the
+full-history model gives the lower MSE (Table~\ref{tab:app-mse}).
+
+\subsection{Interventions on the KV cache}
+
+At $(7,2)$ we keep B's query at frame 15 fixed. For each episode we generate
+a second version with one change and replace the affected KV records
+in the frozen model. We compare the original and updated predictions against
+the correct B reading \emph{after} the change.
+\begin{enumerate}[leftmargin=1.8em,itemsep=2pt,topsep=4pt]
+\item Redraw A's observation map. All seven A readings change, while B's target stays fixed.
+\item Redraw $\omega_3$ holding frames 10--15 fixed. Only A's frame 9 changes in the
+visible history. The same change in the turn applies to $15\to16$.
+\item Reverse $\chi_B$. B's maps agree at frame 15 but give different readings at frames 14 and 16.
+\end{enumerate}
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering\small
+\makeatletter\def\@captype{table}\makeatother
+\begin{tabular}{@{}llrr@{}}
+\toprule
+& & \multicolumn{2}{c}{MSE against B's post-intervention target}\\
+\cmidrule(l){3-4}
+Change & KV records replaced & Old forecast & Updated forecast\\
+\midrule
+A's map $(\phi_A, \chi_A)$ & A, frames 9--15 & 0.00171 & 0.00170\\
+Shared turn $\omega_3$ & A, frame 9 & 0.08763 & \textbf{0.00172}\\
+B's twist sign $\chi_B$ & B, frame 14 & 0.06594 & \textbf{0.00171}\\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Replacing KV records at $(7,2)$} ($4{,}096$ episodes, five seeds). The mean squared
+change in the forecast is $0.00037$ for A's map and $0.08489$ for the shared turn.}
+\label{tab:cache}
+\end{minipage}
+\end{center}
+
+\textbf{B uses the motion that A recorded and expresses it through B's map.}
+The updated forecast follows changes in the shared turn and B's twist, while
+remaining nearly unchanged under a new A map. This selectivity develops
+throughout the network. At the attention head outputs, changing A's map
+produces $43.07\%$ as much mean squared change as changing the shared turn.
+At the final forecast the ratio is $0.44\%$ (Table~\ref{tab:app-diag}).
+\clearpage
+
+\section{Cross-Modal Communication through Shared Geometry}
+\label{sec:approx}
+
+In the circle experiment, the six-step cycle makes A's transition $9\to10$
+relevant to B's forecast for $15\to16$. Both turns use the same angular
+increment $\omega_3$. Shared geometry lets B use that earlier transition
+even though A recorded it in different coordinates. The same principle
+applies to any law $f$. Projecting \emph{both endpoints} of a transition
+recovers the same example of $f$ from either sensor.
+For any observation maps satisfying \eqref{eq:obs},
+\begin{equation}
+ \boxed{\bigl(\pi_A(\bm x^{(A)}),\pi_A(\bm y^{(A)})\bigr)
+     =(z,f(z))
+     =\bigl(\pi_B(\bm x^{(B)}),\pi_B(\bm y^{(B)})\bigr).}
+ \label{eq:same}
+\end{equation}
+\textbf{For any candidate law, A can compute the score B would have obtained.}
+The common pair in \eqref{eq:same} supplies all the evidence needed to
+score that transition, even when the raw labels live in different spaces.
+
+\subsection{Scoring the dynamics and B's observation map}
+
+Following \citet{shi}, store candidate functions at a grid of reference states.
+Here we use one list of candidate dynamics $g_j\in\cF$ and one list of candidate
+B displacements $\bm b_\ell\in\cS_B$, of sizes $N_{\cF}$ and $N_{\cS}$.
+The functions in both classes are uniformly Lipschitz. For a known step index $q$ from a fixed finite set, read $g(z)$ and $f(z)$
+as $g(q,z)$ and $f(q,z)$, storing one column per index.
+
+Each A transition gives one example of the dynamics. Each B transition gives
+\emph{two} observations of B's map. At either endpoint $\bm u=\bm\tau_B(v)$,
+the residual $\bm u-\bm\iota_B(\pi_B(\bm u))$ equals $\bm s_B(v)$.
+The corresponding losses on a transition starting at $z$ are
+\begin{equation}
+\begin{aligned}
+ L_A(g,z)&=\norm{\bm\iota_A(g(z))-\bm\iota_A(f(z))}^2,\\
+ L_B(\bm b,z)&=\tfrac12\norm{\bm b(z)-\bm s_B(z)}^2
+                +\tfrac12\norm{\bm b(f(z))-\bm s_B(f(z))}^2 .
+\end{aligned}
+\label{eq:losses}
+\end{equation}
+The choice of A's embedding fixes a common distance for scoring dynamics.
+Write $R_A,R_B$ for the averages of these losses over the respective transitions.
+Using both endpoints matters in Table~\ref{tab:cache}. The two possible twists of B
+agree at the end of $14\to15$. Its starting point distinguishes them.
+
+\subsection{What the query reads from the cache}
+
+In the construction, each transition token stores one loss per candidate
+in its value vector $\bm V_i^{(m)}$. At B's query, two heads read
+\[
+ \frac1{n_A}\sum_i\bm V_i^{(A)}
+   =\bigl(\widehat R_A(g_j)\bigr)_{j=1}^{N_{\cF}},
+ \qquad
+ \frac1{n_B}\sum_i\bm V_i^{(B)}
+   =\bigl(\widehat R_B(\bm b_\ell)\bigr)_{\ell=1}^{N_{\cS}} .
+\]
+Hats denote scores computed with the finite grid. The network favors candidates
+with small scores in each list, then evaluates the estimated B map at the
+predicted next state.
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering
+\begin{tikzpicture}[>=Stealth, font=\footnotesize,
+  box/.style={draw=ink!60, rounded corners=3pt, line width=0.65pt, inner sep=4.5pt, align=center}]
+
+  % Column headers
+  \node[font=\scriptsize\bfseries, text=ink!80, align=center] at (1.45, 2.08) {Prompt $P$\\\& query};
+  \node[font=\scriptsize\bfseries, text=ink!80, align=center] at (5.45, 2.08) {Layer 1\\Landmarks and scores};
+  \node[font=\scriptsize\bfseries, text=ink!80, align=center] at (9.70, 2.08) {Layer 2\\Average the scores};
+  \node[font=\scriptsize\bfseries, text=ink!80, align=center] at (13.60, 2.08) {B's prediction\\$\bm{W}_O^{(B)} \to \mathrm{FFN}_B$};
+
+  % Top row: Stream A
+  \node[box, draw=sea!80, fill=sea!6, text=sea, minimum width=2.65cm] (inA) at (1.45, 1.08)
+    {Stream A ($n_A$ pairs)\\$(\bm{x}_i^{(A)}, \bm{y}_i^{(A)})$};
+  \node[box, draw=sea!80, fill=sea!6, text=ink, minimum width=3.55cm] (spA) at (5.45, 1.08)
+    {projects both endpoints\\and scores each $g_j$};
+  \node[box, draw=sea, fill=sea!12, text=sea, minimum width=3.20cm] (hd1) at (9.70, 1.08)
+    {\textbf{Head 1} (width $N_{\cF}$)\\returns $\widehat{R}_A(g_j)$};
+
+  % Middle row: Query
+  \node[box, draw=ink!70, fill=ink!4, text=ink, minimum width=2.65cm] (inQ) at (1.45, 0.00)
+    {Query $\bm{x}_*^{(B)}$};
+  \node[box, draw=ink!70, fill=ink!4, text=ink, minimum width=3.55cm] (spQ) at (5.45, 0.00)
+    {evaluates the $g_j$ at\\the projected query};
+
+  % Bottom row: Stream B
+  \node[box, draw=rust!80, fill=rust!6, text=rust, minimum width=2.65cm] (inB) at (1.45, -1.08)
+    {Stream B ($n_B$ pairs)\\$(\bm{x}_i^{(B)}, \bm{y}_i^{(B)})$};
+  \node[box, draw=rust!80, fill=rust!6, text=ink, minimum width=3.55cm] (spB) at (5.45, -1.08)
+    {uses both residuals\\to score each $\bm b_\ell$};
+  \node[box, draw=rust, fill=rust!12, text=rust, minimum width=3.20cm] (hd2) at (9.70, -1.08)
+    {\textbf{Head 2} (width $N_{\cS}$)\\returns $\widehat{R}_B(\bm{b}_\ell)$};
+
+  % Right block: Merge W_O + FFN_B
+  \node[box, draw=ink, fill=gold!10, text=ink, minimum width=3.05cm, minimum height=2.45cm] (out) at (13.60, 0.00)
+    {predict the state\\using A's scores\\[3pt]apply B's map\\at that state};
+
+  % Planar non-crossing arrows
+  \draw[->, sea, semithick] (inA) -- (spA);
+  \draw[->, sea, semithick] (spA) -- (hd1);
+  \draw[->, sea, thick] (hd1.east) -- ([yshift=0.68cm]out.west);
+
+  \draw[->, ink!75, semithick] (inQ) -- (spQ);
+  \draw[->, ink!70, densely dashed, semithick] (spQ.north east) -- ([xshift=-0.55cm]hd1.south);
+  \draw[->, ink!70, densely dashed, semithick] (spQ.south east) -- ([xshift=-0.55cm]hd2.north);
+  \draw[->, ink!75, semithick] (spQ.east) -- (out.west);
+
+  \draw[->, rust, semithick] (inB) -- (spB);
+  \draw[->, rust, semithick] (spB) -- (hd2);
+  \draw[->, rust, thick] (hd2.east) -- ([yshift=-0.68cm]out.west);
+\end{tikzpicture}
+\makeatletter\def\@captype{figure}\makeatother
+\caption{\textbf{A fixed-weight MoT construction.} Two heads average the scores over different
+histories. The query evaluations reach B's FFN through the residual connection.}
+\label{fig:mot-2layer}
+\end{minipage}
+\end{center}
+
+In the circle experiment the model receives individual frames. At B's query,
+two heads place $92\%$ and $89\%$ of their attention on A's frames 9 and 10,
+respectively. We selected the head for each frame by its mean attention
+weight on 1,024 separate episodes. The time index picks out a particular
+earlier transition.
+For a general law we use one token per observed transition and aggregate
+the evidence for each candidate over the available history.
+
+\clearpage
+
+\subsection{Implementation by a fixed MoT}
+
+Choose $K\lesssim h^{-d}$ landmarks $\bar z_k$ covering $\cM$ at mesh $h$
+in both embeddings. At landmark $k$ the model stores the clean points
+$\bm\iota_m(\bar z_k)$ and all candidate values there.
+Here $h$ controls the spatial resolution, while $r$ controls the accuracy
+of candidate selection. The constants below depend only on the fixed geometry,
+the displacement bounds and the uniform Lipschitz constants.
+
+\begin{theorem}[Two lookups in a fixed MoT]\label{thm:approx}
+For any $0<h,r<1$ and the two finite lists above, there is a two-layer,
+two-head MoT of attention width $D\lesssim h^{-d}+N_{\cF}+N_{\cS}$
+with weights independent of the task and context lengths.
+For every prompt it computes nonnegative candidate scores satisfying
+\begin{equation}
+ \left|\sqrt{\widehat R_m}-\sqrt{R_m}\right|\lesssim h
+ \qquad\text{for each candidate in each list.}
+ \label{eq:loss-approx}
+\end{equation}
+Within each list of size $N$, give each candidate weight proportional to
+$\exp[-\log(2N)\widehat R/r^2]$. Write $w_j$ and $v_\ell$ for the resulting
+normalized weights on the dynamics and displacements.
+The forecast satisfies
+\begin{equation}
+ \norm{\widehat{\bm y}_*-\bm y_*^{(B)}}^2
+ \lesssim h^2+\sum_j w_j L_A(g_j,z_*)+\sum_\ell v_\ell L_B(\bm b_\ell,z_*).
+ \label{eq:pointwise-comp}
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+\emph{Step 1. Locate both endpoints.}
+The first layer uses one head per endpoint, with attention restricted to that
+sensor's stored landmarks. For a reading $\bm x=\bm\tau_m(z)$ the weights
+are $p_k\propto\exp(-\beta\norm{\bm x-\bm\iota_m(\bar z_k)}^2)$, with
+$\beta=\log(2K)/h^2$. This is dot-product attention with the squared key norm
+included as a bias. We use the elementary softmax bound
+\begin{equation}
+ p=\softmax(-\beta a)
+ \quad\Longrightarrow\quad
+ \sum_k p_k a_k\le\min_k a_k+\frac{\log K}{\beta},
+ \label{eq:sm-basic}
+\end{equation}
+which follows by expanding $\log p_k$ and using $-\sum_k p_k\log p_k\le\log K$.
+
+Write $\bm d_k=\bm\iota_m(\bar z_k)-\bm\iota_m(z)$. Subtracting the common
+cost $\norm{\bm s_m(z)}^2$ leaves
+\[
+ (1-\sigma_m/\rho_m)\norm{\bm d_k}^2
+ \le a_k=\norm{\bm d_k}^2-2\ip{\bm s_m(z)}{\bm d_k}
+ \le 2\norm{\bm d_k}^2
+\]
+by the reach inequality \citep[Theorem~4.18]{federer}. A landmark lies within
+$h$, so \eqref{eq:sm-basic} gives $\sum_k p_k\norm{\bm d_k}^2\lesssim h^2$.
+Each smooth embedding of the compact manifold is bi-Lipschitz onto its image.
+Thus averaging any stored Lipschitz function with these weights recovers its
+value at $z$ within $O(h)$ by Cauchy--Schwarz. The same estimate holds if
+calibration perturbs the landmark keys by $O(h^2)$, since this changes each
+bounded squared distance by $O(h^2)$.
+
+
+\smallskip
+\noindent\emph{Step 2. Score and average.}
+At each endpoint we now have the clean point, its residual and the candidate
+values to accuracy $O(h)$. The first FFN computes \eqref{eq:losses}, approximating
+each square by linear interpolation on a grid of spacing $h$. This ReLU spline
+overestimates a square by at most $h^2$. In layer two, fixed masks let the
+two query heads read A and B transition tokens separately. Equal logits give
+uniform averages. The reverse triangle inequality for the stacked residuals,
+scaled by the square root of their count, gives \eqref{eq:loss-approx}.
+
+
+\smallskip
+\noindent\emph{Step 3. Predict the state and apply B's map.}
+Let $\bm u$ be the weighted average, with weights $w_j$, of the estimates of
+$\bm\iota_B(g_j(z_*))$. By Jensen's inequality and equivalence of the two
+embedding distances,
+$\norm{\bm u-\bm\iota_B(f(z_*))}^2\lesssim h^2+\sum_j w_j L_A(g_j,z_*)$.
+Extend each $\bm b_\ell\circ\bm\iota_B^{-1}$ from $\cM_B$ to a Lipschitz
+function $\bar{\bm b}_\ell$ on the ambient space, coordinate by coordinate.
+The output projection places both score vectors alongside the query evaluations.
+The composition below is continuous on a compact input set, so the final FFN
+can approximate it within $h$,
+\[
+ \widehat{\bm y}_*
+ \ \approx\
+ \underbrace{\vphantom{\sum_\ell}\bm u}_{\text{predicted state in B's embedding}}
+ \ +\
+ \underbrace{\sum_\ell v_\ell\,\bar{\bm b}_\ell(\bm u)}_{\text{B's estimated displacement at that state}} .
+\]
+Moving from $\bm u$ to the true clean endpoint costs at most a constant times
+the state error by Lipschitz continuity. There the squared error of candidate
+$\ell$ is at most $2L_B(\bm b_\ell,z_*)$. Jensen's inequality gives
+\eqref{eq:pointwise-comp}. One slot per landmark and a fixed number of attention
+coordinates per candidate suffice. The FFNs may be wider.
+\end{proof}
+\clearpage
+
+\section{In-Context Sample Complexity and Cross-Modal Transfer}
+\label{sec:stat}
+
+For the sample bound, fix the task and draw the starting states of A's
+$n_A$ transitions and the query independently from $\mu$. B observes a fixed
+subset of $n_B$ transitions, or an independent sample from the same distribution.
+For an indexed law, sample the index and state jointly. Let $N_{\cF}(r)$ be
+the size of a minimal $r$-cover of $\{\bm\iota_A\circ g:g\in\cF\}$ in $L^2(\mu)$
+and $N_{\cS}(r)$ that of $\cS_B$ in the uniform norm, with centers in the
+respective classes. A uniform cover of B's maps works for any distribution
+of next states induced by $f$.
+
+\begin{theorem}[Sample cost of each function]\label{thm:stat}
+Use these covers in Theorem~\ref{thm:approx}. For every task
+$f\in\cF$, $\bm s_B\in\cS_B$ and any A displacement satisfying \eqref{eq:obs},
+with probability at least $1-\delta$ over the context,
+\begin{equation}
+ \E_*\norm{\widehat{\bm y}_*-\bm y_*^{(B)}}^2
+ \lesssim h^2+r^2
+ +\frac{\log N_{\cF}(r)+\log(4/\delta)}{n_A}
+ +\frac{\log N_{\cS}(r)+\log(4/\delta)}{n_B},
+ \label{eq:rate}
+\end{equation}
+where $\E_*$ averages over the independent query and $0<\delta<1$.
+\end{theorem}
+
+\begin{proof}
+For either list let $\bar R$ be the expectation of the corresponding loss in
+\eqref{eq:losses}. Each cover contains a candidate with $\bar R\le r^2$.
+The two endpoint errors for B form \emph{one loss per transition}, so there
+are $n_B$ independent losses. Squaring \eqref{eq:loss-approx} gives
+$\tfrac12R-O(h^2)\le\widehat R\le 2R+O(h^2)$.
+Average \eqref{eq:pointwise-comp} over the query. Since the weights depend only
+on the context, the two weighted sums now involve $\bar R$. Apply
+Lemma~\ref{lem:app-erm} to each list with failure probability $\delta/2$
+and take a union bound. The two sensors may share examples.
+\end{proof}
+
+B alone can score both lists from its own transitions. With A's history,
+\eqref{eq:same} lets it use all $n_A$ transitions for the first list.
+The complexity terms in the two upper bounds are
+\begin{equation}
+\underbrace{\frac{\log N_{\cF}(r) + \log N_{\cS}(r)}{n_B}}_{\text{B alone}}
+\qquad\longrightarrow\qquad
+\underbrace{\frac{\log N_{\cF}(r)}{n_A}}_{\text{dynamics from A}}
+\;+\;
+\underbrace{\frac{\log N_{\cS}(r)}{n_B}}_{\text{B's observation map}}.
+\label{eq:comparison}
+\end{equation}
+\textbf{Once A supplies enough examples of the dynamics, B's sample requirement
+in this bound depends only on its observation family.} This is especially useful
+when the dynamics are complex and B's map is simple. If both sensors see
+exactly the same transitions, this sample advantage disappears. The grid size $K$ enters the attention width. Only the function
+lists enter the statistical terms because all candidates use the same grid.
+
+The circle study illustrates this distinction on a dependent trajectory.
+Two schedules differing only in $\omega_3$ can agree on frames 10--15
+and disagree on frame 16. A's frame 9 separates them. Conversely, even the
+entire A trajectory leaves the two B twists possible. B's frame 14 separates
+them. The drop in Figure~\ref{fig:history} occurs precisely when A
+first supplies evidence for the missing turn.
+\appendix
+\setcounter{lemma}{0}
+\renewcommand{\thelemma}{\thesection.\arabic{lemma}}
+\renewcommand{\theHlemma}{\thesection.\arabic{lemma}}
+
+\section{Selection from a finite list}\label{app:erm}
+\begin{lemma}\label{lem:app-erm}
+Let $R_j$ be the sample means of $N$ losses in $[0,C]$ on $n$ independent
+draws, with population means $\bar R_j$ and $\min_j\bar R_j\le r^2$.
+If $\tfrac12 R_j-\Delta\le\widehat R_j\le 2R_j+2\Delta$, the weights
+of Theorem~\ref{thm:approx} satisfy, with probability at least $1-\delta$,
+\[
+ \sum_j w_j\bar R_j\lesssim r^2+\Delta+\frac{C}{n}\log(2N/\delta).
+\]
+\end{lemma}
+\begin{proof}
+Let $U$ denote a loss normalized by $C$. The bounds $e^u\le 1+2u$ and
+$e^{-u}\le1-u/2$ on $[0,1]$ give $\E e^U\le e^{2\E U}$ and
+$\E e^{-U}\le e^{-\E U/2}$. Multiplying over the independent draws yields
+\[
+ \E e^{n(R_j-2\bar R_j)/C}\le1,\qquad
+ \E e^{n(\bar R_j/2-R_j)/C}\le1 .
+\]
+Markov's inequality and a union bound give $\bar R_j/2-a\le R_j\le2\bar R_j+a$
+for every $j$, where $a=(C/n)\log(2N/\delta)$. The claim follows from
+\eqref{eq:sm-basic} applied to the candidate weights,
+\[
+ \tfrac14\sum_jw_j\bar R_j-a/2-\Delta
+ \le\sum_jw_j\widehat R_j\le\min_j\widehat R_j+r^2
+ \le 5r^2+2a+2\Delta .\qedhere
+\]
+\end{proof}
+\clearpage
+
+\section{Experimental Configuration and Control Results}
+\label{app:exp}
+
+The MoT has 101,126 parameters. Each sensor has its own input and output maps,
+attention projections and two-layer GELU FFN (hidden width 256).
+A single block uses width 64, four heads, rotary time encodings and causal
+attention over both streams, including simultaneous readings. The baseline
+trains two independent Transformers, each matching one branch (50,563 parameters).
+We train for 3,000 AdamW steps with 512 fresh episodes per step, averaging
+next-frame MSE over positions with at least two visible readings per sensor.
+We give each sensor equal weight and select checkpoints on validation loss.
+
+The mixed schedule cycles in shuffled order through $(16,k)$ and $(k,k)$ for
+$k\in\{2,3,4,6,8,16\}$, counting $(16,16)$ once. Full-history pretraining uses
+only $(16,16)$. All reported means use training seeds $11,29,41,67,83$.
+
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering\small
+\makeatletter\def\@captype{table}\makeatother
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llllr@{}}
+\toprule
+Model & Pretraining & Motion & Frames $(a,b)$ & B MSE\\
+\midrule
+MoT & Mixed & Six speeds & $(2,2)$ / $(6,2)$ & $0.04340$ / $0.04560$\\
+MoT & Mixed & Six speeds & $(7,2)$ / $(7,7)$ & $\mathbf{0.00174}$ / $0.00130$\\
+MoT & Mixed & Six speeds & $(16,2)$ / $(16,16)$ & $0.00153$ / $0.00118$\\
+MoT & Full & Six speeds & $(16,2)$ / $(16,16)$ & $0.06991$ / $0.00055$\\
+B alone & Mixed & Six speeds & $b=2$ / $b=7$ & $0.04313$ / $0.04083$\\
+B alone & Full & Six speeds & $b=2$ / $b=7$ & $0.04385$ / $0.00147$\\
+MoT & Mixed & Constant speed & $(2,2)$ / $(16,2)$ & $0.00112$ / $0.00111$\\
+\bottomrule
+\end{tabular*}
+\caption{\textbf{B's frame-16 forecast error} ($2{,}048$ test episodes). Each pair of MSEs follows the
+order of the frame counts. The constant-speed control is trained separately.}
+\label{tab:app-mse}
+\end{minipage}
+\end{center}
+
+\subsection*{Sensitivity and composition of changes}
+
+At each stage we measure the mean squared change in B's representation under
+the first two interventions of Table~\ref{tab:cache}. Dividing the change due
+to A's map by the change due to the shared turn compares their effects
+at the same stage. We take the ratio of the two means over seeds.
+
+We also change $\omega_3$ and $\chi_B$ together. At each stage, add the changes
+from the two separate interventions to the original activation, then run
+the remaining network. We score the resulting forecast against the target
+for the joint intervention. A full forward pass with both changes gives
+MSE $0.00171$.
+
+\begin{center}
+\begin{minipage}{\textwidth}
+\centering\small
+\makeatletter\def\@captype{table}\makeatother
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrr@{}}
+\toprule
+Stage at B's query & A map / shared turn & MSE after adding changes\\
+\midrule
+Attention head outputs & $43.07\%$ & ---\\
+Before the FFN & $17.40\%$ & $0.00177$\\
+After the FFN, before final normalization & $4.90\%$ & $0.00246$\\
+Final 3D forecast & $0.44\%$ & $0.01545$\\
+\bottomrule
+\end{tabular*}
+\caption{\textbf{Two tests of the frozen MoT at $(7,2)$} ($4{,}096$ episodes). The last
+column measures the accuracy of combining two separate edits.}
+\label{tab:app-diag}
+\end{minipage}
+\end{center}
+
+Adding changes in hidden space works well on either side of the FFN, where the
+model still applies final normalization and readout. Adding the two 3D forecast
+changes directly loses accuracy. KV replacements in Table~\ref{tab:cache} agreed
+with complete forward passes to within $2\times10^{-6}$ per coordinate.
+
+\begingroup
+\small
+\begin{thebibliography}{5}
+\bibitem[Shi et~al.(2026)]{shi}
+Z.~Shi, R.~Lai, A.~Cloninger, and W.~Liao.
+\newblock \href{https://arxiv.org/abs/2609.29060}{Transformers as cross-task learners: Shared structure drives sample efficiency in in-context learning}.
+\newblock \emph{arXiv:2609.29060}, 2026.
+
+\bibitem[Liang et~al.(2025)]{mot}
+W.~Liang et~al.
+\newblock \href{https://arxiv.org/abs/2411.04996}{Mixture-of-Transformers: A sparse and scalable architecture for multi-modal foundation models}.
+\newblock \emph{Transactions on Machine Learning Research}, 2025.
+
+\bibitem[Lederman and Talmon(2018)]{lederman}
+R.~R. Lederman and R.~Talmon.
+\newblock Learning the geometry of common latent variables using alternating-diffusion.
+\newblock \emph{Applied and Computational Harmonic Analysis}, 44(3):509--536, 2018.
+
+\bibitem[Talmon and Wu(2019)]{talmon}
+R.~Talmon and H.-T. Wu.
+\newblock Latent common manifold learning with alternating diffusion: Analysis and applications.
+\newblock \emph{Applied and Computational Harmonic Analysis}, 47(3):848--892, 2019.
+
+\bibitem[Federer(1959)]{federer}
+H.~Federer.
+\newblock Curvature measures.
+\newblock \emph{Transactions of the American Mathematical Society}, 93(3):418--491, 1959.
+\end{thebibliography}
+\endgroup
+
+\end{document}
